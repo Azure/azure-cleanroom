@@ -88,6 +88,77 @@ runs:
         jq -e '.spdxVersion == "SPDX-2.2" and (.packages | length > 0)' \
           handoff/sbom/_manifest/spdx_2.2/manifest.spdx.json
 
+    # The shipped thing, not just the handoff archive, gets signed provenance and a signed
+    # SBOM. For images the subject is the image index digest, which publishing preserves,
+    # so consumers can verify the exact digest they run without the handoff archive.
+    - name: Select attestation subject
+      id: subject
+      shell: bash
+      env:
+        OUTPUT_NAME: ${{ inputs.name }}
+        OUTPUT_KIND: ${{ inputs.kind }}
+      run: |
+        set -euo pipefail
+        case "$OUTPUT_KIND" in
+          container)
+            digest=$(jq -r '.[0].Descriptor.digest' handoff/payload/image.json)
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            [[ "$digest" == "$(jq -r '.[0].Id' handoff/payload/image.json)" ]]
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "name=mcr.microsoft.com/azurecleanroom/$OUTPUT_NAME" >> "$GITHUB_OUTPUT"
+            ;;
+          cgs) echo "path=handoff/payload/bundle.json" >> "$GITHUB_OUTPUT" ;;
+          constitution) echo "path=handoff/payload/constitution.json" >> "$GITHUB_OUTPUT" ;;
+          cli) echo "path=handoff/payload/*.whl" >> "$GITHUB_OUTPUT" ;;
+          helm) echo "path=handoff/payload/*.tgz" >> "$GITHUB_OUTPUT" ;;
+          *) echo "::error::Unsupported kind $OUTPUT_KIND"; exit 1 ;;
+        esac
+
+    - name: Attest image provenance
+      id: image-provenance
+      if: inputs.kind == 'container'
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-digest: ${{ steps.subject.outputs.digest }}
+        subject-name: ${{ steps.subject.outputs.name }}
+
+    - name: Attest image SBOM
+      id: image-sbom
+      if: inputs.kind == 'container'
+      uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+      with:
+        subject-digest: ${{ steps.subject.outputs.digest }}
+        subject-name: ${{ steps.subject.outputs.name }}
+        sbom-path: handoff/sbom/_manifest/spdx_2.2/manifest.spdx.json
+
+    - name: Attest file provenance
+      id: file-provenance
+      if: inputs.kind != 'container'
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: ${{ steps.subject.outputs.path }}
+
+    - name: Attest file SBOM
+      id: file-sbom
+      if: inputs.kind != 'container'
+      uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+      with:
+        subject-path: ${{ steps.subject.outputs.path }}
+        sbom-path: handoff/sbom/_manifest/spdx_2.2/manifest.spdx.json
+
+    - name: Include output attestations in the handoff
+      shell: bash
+      env:
+        PROVENANCE_BUNDLE: ${{ steps.image-provenance.outputs.bundle-path || steps.file-provenance.outputs.bundle-path }}
+        SBOM_BUNDLE: ${{ steps.image-sbom.outputs.bundle-path || steps.file-sbom.outputs.bundle-path }}
+      run: |
+        set -euo pipefail
+        test -s "$PROVENANCE_BUNDLE"
+        test -s "$SBOM_BUNDLE"
+        mkdir -p handoff/attestations
+        cp "$PROVENANCE_BUNDLE" handoff/attestations/provenance.jsonl
+        cp "$SBOM_BUNDLE" handoff/attestations/sbom.jsonl
+
     - name: Checksum and archive output
       shell: bash
       env:
@@ -125,7 +196,7 @@ runs:
         path: evidence/
         if-no-files-found: error
         compression-level: 0
-        retention-days: 14
+        retention-days: 30
 
     - name: Publish output summary
       shell: bash
@@ -137,7 +208,8 @@ runs:
           echo "## $OUTPUT_NAME"
           echo "- Source: \`$GITHUB_SHA\`"
           echo "- Artifact: \`handoff-$OUTPUT_NAME-$GITHUB_SHA\`"
-          echo "- Includes payload, SPDX SBOM, source metadata, checksums and signed provenance."
+          echo "- Includes payload, SPDX SBOM, source metadata, checksums, signed output"
+          echo "  provenance and SBOM attestations, and signed archive provenance."
           echo '```'
           sha256sum "evidence/$OUTPUT_NAME.tar.gz"
           echo '```'

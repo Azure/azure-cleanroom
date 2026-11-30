@@ -51,7 +51,7 @@ jobs:
           name: official-build-plan
           path: build-plan.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
   build:
     needs: plan
@@ -207,4 +207,4 @@ jobs:
             build-inventory.json
             inventory-provenance.jsonl
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30

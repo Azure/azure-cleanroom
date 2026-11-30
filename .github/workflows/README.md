@@ -48,7 +48,7 @@ branch; do not merge merely to bootstrap the POC. Reusable workflow calls are al
 ## Handoff and verification
 
 Select an exact successful workflow run and source commit, not an unqualified latest run.
-Artifacts are retained for 14 days:
+Artifacts are retained for 30 days:
 
 - `official-build-plan`: all expected output definitions.
 - `handoff-<name>-<commit>`: `<name>.tar.gz` and its `provenance.jsonl` signature bundle.
@@ -60,7 +60,10 @@ Each output archive contains:
 - `payload/`: a Docker-save image tar plus `image.json`, or the relevant files/chart/wheel.
 - `sbom/_manifest/spdx_2.2/`: the SPDX SBOM and its generated integrity files.
 - `source.json`: output name/kind, repository, commit, workflow identity, run and attempt.
-- `SHA256SUMS`: checksums covering the payload, SBOM, and source metadata.
+- `attestations/provenance.jsonl` and `attestations/sbom.jsonl`: signed build provenance and
+  SPDX SBOM attestations whose subject is the shipped output itself: the image index digest
+  for containers, otherwise the payload file.
+- `SHA256SUMS`: checksums covering the payload, SBOM, attestations, and source metadata.
 
 Container SBOMs scan the locally built image. Other SBOMs scan the delivered files and
 dependencies detectable within them; opaque chart/wheel archives do not imply complete
@@ -91,11 +94,29 @@ manifest digest; record the final manifest digest separately when pushing to ACR
 The full-build gate fails if any planned output fails or any expected handoff artifact
 is missing. Partial artifacts may remain for diagnosis but must not be promoted as a full build.
 
+## Customer verification
+
+Each output's provenance and SBOM are signed with the output itself as the subject. For
+images that is the image index digest, which publishing preserves, so anyone holding only a
+published image reference can verify it without the handoff archive or these artifacts:
+
+```bash
+gh attestation verify oci://<registry>/<repository>@sha256:<digest> \
+  --repo Azure/azure-cleanroom \
+  --signer-workflow Azure/azure-cleanroom/.github/workflows/official_build_test.yml
+```
+
+For a public repository the signatures are recorded in the public Sigstore transparency log
+and GitHub's attestation store, which do not expire with workflow artifacts. Artifact
+retention only needs to cover the time until ADO consumes a build.
+
 ## Next stage: ADO and registry evidence
 
-An ADO consumer in Azure-CleanRoomService must verify the exact successful run, signed
-inventory, archives and checksums before publishing to a POC namespace in `cleanroomemubvt`.
-SBOMs and provenance are sidecars, not automatically embedded in the image. `docker push`
-alone does not publish them: explicitly attach evidence to the final image digest and
-test registry-side discovery and retrieval. Validate preservation again through the
-approved MCR promotion route. Creating or running that consumer is a separate step.
+The ADO consumer is `.pipelines/POC.GitHubHandoff.AcrPublish.yml` in Azure-CleanRoomService.
+It downloads these artifacts with a read-only GitHub token, verifies the exact run attempt,
+signed inventory, archives, and checksums, then publishes to an isolated POC path in
+`cleanroomemubvtregistry`. SBOMs and provenance are sidecars, not automatically embedded in
+the image. `docker push` alone does not publish them, so the consumer attaches the signed
+bundles and SBOM to each final digest, reads them back, and verifies the published digest
+with them. Preservation through the approved MCR promotion route still needs separate
+validation.
