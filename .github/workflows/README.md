@@ -94,11 +94,30 @@ manifest digest; record the final manifest digest separately when pushing to ACR
 The full-build gate fails if any planned output fails or any expected handoff artifact
 is missing. Partial artifacts may remain for diagnosis but must not be promoted as a full build.
 
+## GHCR handoff
+
+Each build job pushes its output to the single POC package
+`ghcr.io/azure/azure-cleanroom-handoff-poc`, tagged `<output>-<commit>`, using only the
+workflow token (`packages: write`). Images are copied from their OCI layout, so the GHCR
+digest equals the built image index digest. Other outputs are OCI artifacts, matching the
+original release actions (`oras push`, Helm chart media types for charts). Attached to each
+digest as referrers:
+
+- signed build provenance and signed SPDX SBOM (Sigstore bundles, pushed by the attest actions);
+- the SPDX SBOM (`application/spdx+json`);
+- `source.json` and `SHA256SUMS` (`application/vnd.microsoft.azurecleanroom.handoff-evidence.v1`).
+
+The inventory job records every output's GHCR digest and referrer digests in the signed
+inventory, and pushes the inventory with its provenance bundle as
+`inventory-<commit>-<run id>-<run attempt>`. The package must be public so the ADO
+consumer can `az acr import` it without a GitHub credential; the import preserves digests
+and the attached signatures.
+
 ## Customer verification
 
-Each output's provenance and SBOM are signed with the output itself as the subject. For
-images that is the image index digest, which publishing preserves, so anyone holding only a
-published image reference can verify it without the handoff archive or these artifacts:
+Each output's provenance and SBOM are signed with its registry digest as the subject (for
+images, the image index digest). Anyone holding a published reference can verify it
+without the handoff archive or these artifacts:
 
 ```bash
 gh attestation verify oci://<registry>/<repository>@sha256:<digest> \
@@ -107,16 +126,13 @@ gh attestation verify oci://<registry>/<repository>@sha256:<digest> \
 ```
 
 For a public repository the signatures are recorded in the public Sigstore transparency log
-and GitHub's attestation store, which do not expire with workflow artifacts. Artifact
-retention only needs to cover the time until ADO consumes a build.
+and GitHub's attestation store, which do not expire with workflow artifacts.
 
 ## Next stage: ADO and registry evidence
 
 The ADO consumer is `.pipelines/POC.GitHubHandoff.AcrPublish.yml` in Azure-CleanRoomService.
-It downloads these artifacts with a read-only GitHub token, verifies the exact run attempt,
-signed inventory, archives, and checksums, then publishes to an isolated POC path in
-`cleanroomemubvtregistry`. SBOMs and provenance are sidecars, not automatically embedded in
-the image. `docker push` alone does not publish them, so the consumer attaches the signed
-bundles and SBOM to each final digest, reads them back, and verifies the published digest
-with them. Preservation through the approved MCR promotion route still needs separate
+It imports the signed inventory, every output, and their referrers from GHCR into an
+isolated POC path in `cleanroomemubvtregistry` with `az acr import` (no GitHub credential),
+then verifies everything from ACR content alone, pinned to the exact run attempt and
+commit. Preservation through the approved MCR promotion route still needs separate
 validation.
