@@ -96,23 +96,27 @@ is missing. Partial artifacts may remain for diagnosis but must not be promoted 
 
 ## GHCR handoff
 
-Each build job pushes its output to the single POC package
-`ghcr.io/azure/azure-cleanroom-handoff-poc`, tagged `<output>-<commit>`, using only the
-workflow token (`packages: write`). Images are copied from their OCI layout, so the GHCR
-digest equals the built image index digest. Other outputs are OCI artifacts, matching the
-original release actions (`oras push`, Helm chart media types for charts). Attached to each
-digest as referrers:
+Each build job pushes its output to `ghcr.io/azure/azurecleanroom-poc/<path>` with only the
+workflow token (`packages: write`). `<path>` is the repository path the official release uses,
+read from the `release-*` actions by `build/Get-OfficialBuildPlan.ps1`, so the layout mirrors
+`<acr>/<env>/azurecleanroom/<path>` and `mcr.microsoft.com/azurecleanroom/<path>`; for example
+`ccf/app/run-js/snp`, `workloads/helm/frontend-service`, and `cli/cleanroom-whl`. Tags match
+the release: the full and 8-character commit, or the chart version (plus the full commit) for
+Helm charts. There is no `latest` tag.
+
+Images are copied from their OCI layout, so the GHCR digest equals the built image index
+digest. Other outputs are OCI artifacts, matching the original release actions (`oras push`,
+Helm chart media types for charts). Attached to each digest as referrers:
 
 - signed build provenance and signed SPDX SBOM (Sigstore bundles, pushed by the attest actions);
 - the SPDX SBOM (`application/spdx+json`);
 - `source.json` and `SHA256SUMS` (`application/vnd.microsoft.azurecleanroom.handoff-evidence.v1`).
 
-The inventory job records every output's GHCR digest and referrer digests in the signed
-inventory, and pushes the inventory with its provenance bundle as
-`inventory-<commit>-<run id>-<run attempt>`. The package must be public so the ADO
-consumer can `az acr import` it without a GitHub credential; the import preserves digests
-and the attached signatures.
-
+The inventory job checks every tag and referrer, records each output's repository, digest,
+tags, and referrer digests in the signed inventory, and pushes the inventory with its
+provenance as `ghcr.io/azure/azurecleanroom-poc/handoff/inventory:<commit>-<run id>-<run attempt>`.
+Each repository path is a separate GHCR package and must be public so the ADO consumer can
+`az acr import` it without a GitHub credential; the import preserves digests and signatures.
 ## Customer verification
 
 Each output's provenance and SBOM are signed with its registry digest as the subject (for

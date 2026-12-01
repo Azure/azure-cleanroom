@@ -11,6 +11,9 @@ inputs:
   dockerfile:
     description: Original Dockerfile, when the output is a container
     default: ""
+  release-path:
+    description: Repository path the official release uses under azurecleanroom/ (for example ccf/app/run-js/snp)
+    required: true
 
 runs:
   using: composite
@@ -88,10 +91,12 @@ runs:
         jq -e '.spdxVersion == "SPDX-2.2" and (.packages | length > 0)' \
           handoff/sbom/_manifest/spdx_2.2/manifest.spdx.json
 
-    # Each output is pushed to the single POC GHCR package without Azure credentials and
-    # signed with its registry digest as the subject. For images that digest is the image
-    # index digest built here; for files and charts it is the OCI artifact manifest digest.
-    # `az acr import` preserves digests, so the signatures verify the exact thing consumers run.
+    # Each output is pushed without Azure credentials to ghcr.io/azure/azurecleanroom-poc/<path>,
+    # mirroring <acr>/<env>/azurecleanroom/<path> and mcr.microsoft.com/azurecleanroom/<path>,
+    # with the release tags (full and 8-character commit; chart version and commit for charts). It is signed with
+    # its registry digest as the subject: the image index digest built here for images, otherwise
+    # the OCI artifact manifest digest. `az acr import` preserves digests, so the signatures
+    # verify the exact thing consumers run.
     - name: Install checksum-verified ORAS
       shell: bash
       env:
@@ -121,10 +126,23 @@ runs:
       env:
         OUTPUT_NAME: ${{ inputs.name }}
         OUTPUT_KIND: ${{ inputs.kind }}
-        HANDOFF_REPOSITORY: ghcr.io/azure/azure-cleanroom-handoff-poc
+        RELEASE_PATH: ${{ inputs.release-path }}
+        HANDOFF_ROOT: ghcr.io/azure/azurecleanroom-poc
       run: |
         set -euo pipefail
-        ref="$HANDOFF_REPOSITORY:$OUTPUT_NAME-$GITHUB_SHA"
+        [[ "$RELEASE_PATH" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]]
+        repository="$HANDOFF_ROOT/$RELEASE_PATH"
+        tags=("$GITHUB_SHA" "${GITHUB_SHA:0:8}")
+        if [[ "$OUTPUT_KIND" == helm ]]; then
+          charts=(handoff/payload/*.tgz)
+          [[ ${#charts[@]} -eq 1 ]]
+          chart_name=$(helm show chart "${charts[0]}" | yq -r .name)
+          chart_version=$(helm show chart "${charts[0]}" | yq -r .version)
+          [[ "$chart_name" == "${RELEASE_PATH##*/}" ]] \
+            || { echo "::error::Chart $chart_name does not match release path $RELEASE_PATH"; exit 1; }
+          tags=("${chart_version//+/_}" "$GITHUB_SHA")
+        fi
+        ref="$repository:${tags[0]}"
         annotations=(
           --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
           --annotation "org.opencontainers.image.revision=$GITHUB_SHA"
@@ -171,10 +189,14 @@ runs:
           *) echo "::error::Unsupported kind $OUTPUT_KIND"; exit 1 ;;
         esac
         [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+        for tag in "${tags[@]:1}"; do
+          oras tag "$repository@$digest" "$tag"
+        done
         echo "digest=$digest" >> "$GITHUB_OUTPUT"
-        echo "repository=$HANDOFF_REPOSITORY" >> "$GITHUB_OUTPUT"
-        jq -n --arg reference "$ref" --arg digest "$digest" \
-          '{reference: $reference, digest: $digest}' > "$GITHUB_WORKSPACE/handoff/registry.json"
+        echo "repository=$repository" >> "$GITHUB_OUTPUT"
+        jq -n --arg repository "$repository" --arg reference "$ref" --arg digest "$digest" \
+          --args '{repository: $repository, reference: $reference, digest: $digest, tags: $ARGS.positional}' \
+          "${tags[@]}" > "$GITHUB_WORKSPACE/handoff/registry.json"
 
     - name: Attest output provenance
       id: output-provenance

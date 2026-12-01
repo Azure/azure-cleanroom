@@ -136,6 +136,7 @@ jobs:
           name: ${{ matrix.name }}
           kind: ${{ matrix.kind }}
           dockerfile: ${{ matrix.dockerfile }}
+          release-path: ${{ matrix.release_path }}
 
   inventory:
     needs: [plan, build]
@@ -149,7 +150,7 @@ jobs:
       attestations: write
       packages: write
     env:
-      HANDOFF_REPOSITORY: ghcr.io/azure/azure-cleanroom-handoff-poc
+      HANDOFF_ROOT: ghcr.io/azure/azurecleanroom-poc
     steps:
       - name: Require every official output to succeed
         shell: bash
@@ -198,9 +199,9 @@ jobs:
               }
               # Every output must be in GHCR with an SPDX SBOM, evidence, and at least
               # two signed Sigstore bundles (provenance and SBOM) attached to its digest.
-              $Reference = "$($env:HANDOFF_REPOSITORY):$($Output.name)-$env:GITHUB_SHA"
-              $Digest = (oras resolve $Reference).Trim()
-              $Subject = "$($env:HANDOFF_REPOSITORY)@$Digest"
+              $Repository = "$($env:HANDOFF_ROOT)/$($Output.release_path)"
+              $Digest = (oras resolve "$($Repository):$env:GITHUB_SHA").Trim()
+              $Subject = "$Repository@$Digest"
               $Referrers = @(
                   (oras discover $Subject --format json | ConvertFrom-Json).referrers |
                       ForEach-Object { [ordered]@{ digest = $_.digest; artifactType = $_.artifactType } }
@@ -211,11 +212,19 @@ jobs:
                   (& $Count 'application/vnd.dev.sigstore.bundle.v0.3+json') -lt 2) {
                   throw "$Subject is missing its SBOM, evidence, or signed attestation referrers."
               }
-              $Registry = [ordered]@{ reference = $Reference; digest = $Digest; referrers = $Referrers }
+              $Tags = @($env:GITHUB_SHA, $env:GITHUB_SHA.Substring(0, 8))
+              $Registry = [ordered]@{ repository = $Repository; digest = $Digest; referrers = $Referrers }
               if ($Output.kind -eq 'helm') {
                   $Chart = oras manifest fetch-config $Subject | ConvertFrom-Json
                   $Registry.chart = [ordered]@{ name = $Chart.name; version = $Chart.version }
+                  $Tags = @(([string]$Chart.version).Replace('+', '_'), $env:GITHUB_SHA)
               }
+              foreach ($Tag in $Tags) {
+                  if ((oras resolve "$($Repository):$Tag").Trim() -ne $Digest) {
+                      throw "$($Repository):$Tag does not resolve to $Digest."
+                  }
+              }
+              $Registry.tags = $Tags
               [ordered]@{ output = $Output; artifact = $Artifact[0]; registry = $Registry }
           }
           [ordered]@{
@@ -244,7 +253,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ref="$HANDOFF_REPOSITORY:inventory-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ref="$HANDOFF_ROOT/handoff/inventory:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           oras push "$ref" build-inventory.json inventory-provenance.jsonl \
             --artifact-type application/vnd.microsoft.azurecleanroom.handoff-inventory.v1 \
             --annotation "org.opencontainers.image.revision=$GITHUB_SHA"
