@@ -148,8 +148,21 @@ runs:
           --annotation "org.opencontainers.image.revision=$GITHUB_SHA"
           --annotation "cleanroom.version=$GITHUB_SHA"
         )
+        # GHCR intermittently rejects the first pushes to newly created packages when many
+        # jobs create packages at once (write_package denied, freshly pushed manifest not
+        # found). Pushes are content-addressed and idempotent, so retry with backoff.
+        retry() {
+          local attempt
+          for attempt in 1 2 3 4 5; do
+            "$@" && return 0
+            echo "::warning::Attempt $attempt failed: $*"
+            sleep $((attempt * 20))
+          done
+          return 1
+        }
         push_file() {
-          oras push "$ref" "$@" "${annotations[@]}" --format json | jq -r .digest
+          retry oras push "$ref" "$@" "${annotations[@]}" --format json > "$RUNNER_TEMP/push.json"
+          jq -r .digest "$RUNNER_TEMP/push.json"
         }
         cd handoff/payload
         case "$OUTPUT_KIND" in
@@ -160,7 +173,7 @@ runs:
             layout="$RUNNER_TEMP/oci-layout"
             mkdir -p "$layout"
             tar -xf "$OUTPUT_NAME.tar" -C "$layout"
-            oras cp --from-oci-layout "$layout@$expected" "$ref"
+            retry oras cp --from-oci-layout "$layout@$expected" "$ref"
             rm -rf "$layout"
             digest=$(oras resolve "$ref")
             [[ "$digest" == "$expected" ]] || { echo "::error::GHCR digest $digest != built $expected"; exit 1; }
@@ -181,16 +194,17 @@ runs:
             charts=(*.tgz)
             [[ ${#charts[@]} -eq 1 ]]
             helm show chart "${charts[0]}" | yq -o=json > "$RUNNER_TEMP/chart-config.json"
-            digest=$(oras push "$ref" \
+            retry oras push "$ref" \
               --config "$RUNNER_TEMP/chart-config.json:application/vnd.cncf.helm.config.v1+json" \
               "${charts[0]}:application/vnd.cncf.helm.chart.content.v1.tar+gzip" \
-              "${annotations[@]}" --format json | jq -r .digest)
+              "${annotations[@]}" --format json > "$RUNNER_TEMP/push.json"
+            digest=$(jq -r .digest "$RUNNER_TEMP/push.json")
             ;;
           *) echo "::error::Unsupported kind $OUTPUT_KIND"; exit 1 ;;
         esac
         [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
         for tag in "${tags[@]:1}"; do
-          oras tag "$repository@$digest" "$tag"
+          retry oras tag "$repository@$digest" "$tag"
         done
         echo "digest=$digest" >> "$GITHUB_OUTPUT"
         echo "repository=$repository" >> "$GITHUB_OUTPUT"
