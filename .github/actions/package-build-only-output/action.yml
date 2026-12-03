@@ -1,0 +1,311 @@
+name: Package build-only output
+description: Generate per-output evidence and attest a portable handoff without Azure authentication
+
+inputs:
+  name:
+    description: Official output name
+    required: true
+  kind:
+    description: Output kind
+    required: true
+  dockerfile:
+    description: Original Dockerfile, when the output is a container
+    default: ""
+  release-path:
+    description: Repository path the official release uses under azurecleanroom/ (for example ccf/app/run-js/snp)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install checksum-verified SBOM tool
+      shell: bash
+      env:
+        SBOM_TOOL_VERSION: v4.1.5
+        SBOM_TOOL_SHA256: bf5d4f99bc98c119d549d08fc02ae92598a7a42772f17317c01031a92632e05b
+      run: |
+        set -euo pipefail
+        tool="$RUNNER_TEMP/sbom-tool"
+        release="https://github.com/microsoft/sbom-tool/releases/download"
+        curl --fail --location --retry 3 \
+          "$release/$SBOM_TOOL_VERSION/sbom-tool-linux-x64" --output "$tool"
+        echo "$SBOM_TOOL_SHA256  $tool" | sha256sum --check -
+        chmod +x "$tool"
+
+    - name: Validate payload and record source identity
+      shell: bash
+      env:
+        OUTPUT_NAME: ${{ inputs.name }}
+        OUTPUT_KIND: ${{ inputs.kind }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+      run: |
+        set -euo pipefail
+        case "$OUTPUT_KIND" in
+          container)
+            test -s "handoff/payload/$OUTPUT_NAME.tar"
+            jq -e 'length == 1 and (.[0].Id | startswith("sha256:"))' \
+              handoff/payload/image.json
+            ;;
+          cgs)
+            jq -e 'type == "object" and has("modules") and has("metadata")' \
+              handoff/payload/bundle.json
+            jq -e '.packages | length > 0' handoff/payload/package-lock.json
+            ;;
+          constitution)
+            jq -e 'type == "string" and length > 0' handoff/payload/constitution.json
+            ;;
+        esac
+        jq -n \
+          --arg name "$OUTPUT_NAME" --arg kind "$OUTPUT_KIND" \
+          --arg repository "$GITHUB_REPOSITORY" --arg commit "$(git rev-parse HEAD)" \
+          --arg ref "$GITHUB_REF" --arg workflow_ref "$GITHUB_WORKFLOW_REF" \
+          --arg workflow_sha "$GITHUB_WORKFLOW_SHA" --arg dockerfile "$DOCKERFILE" \
+          --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+          '{name: $name, kind: $kind, repository: $repository, commit: $commit, ref: $ref,
+            workflow_ref: $workflow_ref, workflow_sha: $workflow_sha, dockerfile: $dockerfile,
+            run_id: $run_id, run_attempt: $run_attempt, platform: "linux/amd64"}' \
+          > handoff/source.json
+
+    - name: Generate per-output SPDX SBOM
+      shell: bash
+      env:
+        OUTPUT_NAME: ${{ inputs.name }}
+        OUTPUT_KIND: ${{ inputs.kind }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$GITHUB_WORKSPACE/handoff/sbom"
+        args=(
+          -pn "$OUTPUT_NAME" -pv "$GITHUB_SHA" -ps Microsoft
+          -nsb "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          -mi SPDX:2.2
+        )
+        if [[ "$OUTPUT_KIND" == container ]]; then
+          "$RUNNER_TEMP/sbom-tool" generate "${args[@]}" \
+            -di "$OUTPUT_NAME:$GITHUB_SHA" -m "$GITHUB_WORKSPACE/handoff/sbom"
+        else
+          "$RUNNER_TEMP/sbom-tool" generate "${args[@]}" \
+            -b "$GITHUB_WORKSPACE/handoff/payload" \
+            -bc "$GITHUB_WORKSPACE/handoff/payload" \
+            -m "$GITHUB_WORKSPACE/handoff/sbom"
+        fi
+        jq -e '.spdxVersion == "SPDX-2.2" and (.packages | length > 0)' \
+          handoff/sbom/_manifest/spdx_2.2/manifest.spdx.json
+
+    # Each output is pushed without Azure credentials to ghcr.io/azure/azurecleanroom-poc/<path>,
+    # mirroring <acr>/<env>/azurecleanroom/<path> and mcr.microsoft.com/azurecleanroom/<path>,
+    # with the release tags (full and 8-character commit; chart version and commit for charts). It is signed with
+    # its registry digest as the subject: the image index digest built here for images, otherwise
+    # the OCI artifact manifest digest. `az acr import` preserves digests, so the signatures
+    # verify the exact thing consumers run.
+    - name: Install checksum-verified ORAS
+      shell: bash
+      env:
+        ORAS_VERSION: 1.4.0
+        ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/oras.tar.gz"
+        curl --fail --location --retry 3 --output "$archive" \
+          "https://github.com/oras-project/oras/releases/download/v$ORAS_VERSION/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+        echo "$ORAS_SHA256  $archive" | sha256sum --check -
+        mkdir -p "$RUNNER_TEMP/oras"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/oras" oras
+        echo "$RUNNER_TEMP/oras" >> "$GITHUB_PATH"
+
+    - name: Log in to GHCR with the workflow token
+      shell: bash
+      env:
+        GHCR_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+    - name: Push output to GHCR
+      id: push
+      shell: bash
+      env:
+        OUTPUT_NAME: ${{ inputs.name }}
+        OUTPUT_KIND: ${{ inputs.kind }}
+        RELEASE_PATH: ${{ inputs.release-path }}
+        HANDOFF_ROOT: ghcr.io/azure/azurecleanroom-poc
+      run: |
+        set -euo pipefail
+        [[ "$RELEASE_PATH" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]]
+        repository="$HANDOFF_ROOT/$RELEASE_PATH"
+        tags=("$GITHUB_SHA" "${GITHUB_SHA:0:8}")
+        if [[ "$OUTPUT_KIND" == helm ]]; then
+          charts=(handoff/payload/*.tgz)
+          [[ ${#charts[@]} -eq 1 ]]
+          chart_name=$(helm show chart "${charts[0]}" | yq -r .name)
+          chart_version=$(helm show chart "${charts[0]}" | yq -r .version)
+          [[ "$chart_name" == "${RELEASE_PATH##*/}" ]] \
+            || { echo "::error::Chart $chart_name does not match release path $RELEASE_PATH"; exit 1; }
+          tags=("${chart_version//+/_}" "$GITHUB_SHA")
+        fi
+        ref="$repository:${tags[0]}"
+        annotations=(
+          --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+          --annotation "org.opencontainers.image.revision=$GITHUB_SHA"
+          --annotation "cleanroom.version=$GITHUB_SHA"
+        )
+        # GHCR intermittently rejects the first pushes to newly created packages when many
+        # jobs create packages at once (write_package denied, freshly pushed manifest not
+        # found). Pushes are content-addressed and idempotent, so retry with backoff.
+        retry() {
+          local attempt
+          for attempt in 1 2 3 4 5; do
+            "$@" && return 0
+            echo "::warning::Attempt $attempt failed: $*"
+            sleep $((attempt * 20))
+          done
+          return 1
+        }
+        push_file() {
+          retry oras push "$ref" "$@" "${annotations[@]}" --format json > "$RUNNER_TEMP/push.json"
+          jq -r .digest "$RUNNER_TEMP/push.json"
+        }
+        cd handoff/payload
+        case "$OUTPUT_KIND" in
+          container)
+            expected=$(jq -r '.[0].Descriptor.digest' image.json)
+            [[ "$expected" =~ ^sha256:[a-f0-9]{64}$ ]]
+            [[ "$expected" == "$(jq -r '.[0].Id' image.json)" ]]
+            layout="$RUNNER_TEMP/oci-layout"
+            mkdir -p "$layout"
+            tar -xf "$OUTPUT_NAME.tar" -C "$layout"
+            retry oras cp --from-oci-layout "$layout@$expected" "$ref"
+            rm -rf "$layout"
+            digest=$(oras resolve "$ref")
+            [[ "$digest" == "$expected" ]] || { echo "::error::GHCR digest $digest != built $expected"; exit 1; }
+            ;;
+          cgs|constitution)
+            file=bundle.json; key=bundle.json.digest
+            if [[ "$OUTPUT_KIND" == constitution ]]; then file=constitution.json; key=constitution.js.digest; fi
+            json_digest=$(jq -S -j . "$file" | sha256sum | cut -d ' ' -f 1)
+            annotations+=(--annotation "$key=sha256:$json_digest")
+            digest=$(push_file "$file")
+            ;;
+          cli)
+            wheels=(*.whl)
+            [[ ${#wheels[@]} -eq 1 ]]
+            digest=$(push_file "${wheels[0]}")
+            ;;
+          helm)
+            charts=(*.tgz)
+            [[ ${#charts[@]} -eq 1 ]]
+            helm show chart "${charts[0]}" | yq -o=json > "$RUNNER_TEMP/chart-config.json"
+            retry oras push "$ref" \
+              --config "$RUNNER_TEMP/chart-config.json:application/vnd.cncf.helm.config.v1+json" \
+              "${charts[0]}:application/vnd.cncf.helm.chart.content.v1.tar+gzip" \
+              "${annotations[@]}" --format json > "$RUNNER_TEMP/push.json"
+            digest=$(jq -r .digest "$RUNNER_TEMP/push.json")
+            ;;
+          *) echo "::error::Unsupported kind $OUTPUT_KIND"; exit 1 ;;
+        esac
+        [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+        for tag in "${tags[@]:1}"; do
+          retry oras tag "$repository@$digest" "$tag"
+        done
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        echo "repository=$repository" >> "$GITHUB_OUTPUT"
+        jq -n --arg repository "$repository" --arg reference "$ref" --arg digest "$digest" \
+          --args '{repository: $repository, reference: $reference, digest: $digest, tags: $ARGS.positional}' \
+          "${tags[@]}" > "$GITHUB_WORKSPACE/handoff/registry.json"
+
+    - name: Attest output provenance
+      id: output-provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-name: ${{ steps.push.outputs.repository }}
+        subject-digest: ${{ steps.push.outputs.digest }}
+        push-to-registry: true
+
+    - name: Attest output SBOM
+      id: output-sbom
+      uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
+      with:
+        subject-name: ${{ steps.push.outputs.repository }}
+        subject-digest: ${{ steps.push.outputs.digest }}
+        sbom-path: handoff/sbom/_manifest/spdx_2.2/manifest.spdx.json
+        push-to-registry: true
+
+    - name: Include output attestations in the handoff
+      shell: bash
+      env:
+        PROVENANCE_BUNDLE: ${{ steps.output-provenance.outputs.bundle-path }}
+        SBOM_BUNDLE: ${{ steps.output-sbom.outputs.bundle-path }}
+      run: |
+        set -euo pipefail
+        test -s "$PROVENANCE_BUNDLE"
+        test -s "$SBOM_BUNDLE"
+        mkdir -p handoff/attestations
+        cp "$PROVENANCE_BUNDLE" handoff/attestations/provenance.jsonl
+        cp "$SBOM_BUNDLE" handoff/attestations/sbom.jsonl
+    - name: Checksum and archive output
+      shell: bash
+      env:
+        OUTPUT_NAME: ${{ inputs.name }}
+      run: |
+        set -euo pipefail
+        (
+          cd handoff
+          find . -type f ! -name SHA256SUMS -print0 \
+            | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum --check SHA256SUMS
+        )
+        mkdir -p evidence
+        tar -cf - -C handoff . | gzip -1 > "evidence/$OUTPUT_NAME.tar.gz"
+
+    - name: Attach SBOM and evidence to the GHCR output
+      shell: bash
+      env:
+        SUBJECT: ${{ steps.push.outputs.repository }}@${{ steps.push.outputs.digest }}
+      run: |
+        set -euo pipefail
+        annotation="org.opencontainers.image.revision=$GITHUB_SHA"
+        (cd handoff/sbom/_manifest/spdx_2.2 && oras attach --artifact-type application/spdx+json \
+          "$SUBJECT" manifest.spdx.json --annotation "$annotation")
+        (cd handoff && oras attach \
+          --artifact-type application/vnd.microsoft.azurecleanroom.handoff-evidence.v1 \
+          "$SUBJECT" source.json SHA256SUMS --annotation "$annotation")
+    - name: Attest output archive
+      id: provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: evidence/${{ inputs.name }}.tar.gz
+
+    - name: Retain provenance bundle
+      shell: bash
+      env:
+        BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
+      run: |
+        set -euo pipefail
+        test -s "$BUNDLE_PATH"
+        cp "$BUNDLE_PATH" evidence/provenance.jsonl
+
+    - name: Upload output and evidence
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: handoff-${{ inputs.name }}-${{ github.sha }}
+        path: evidence/
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 30
+
+    - name: Publish output summary
+      shell: bash
+      env:
+        OUTPUT_NAME: ${{ inputs.name }}
+      run: |
+        set -euo pipefail
+        {
+          echo "## $OUTPUT_NAME"
+          echo "- Source: \`$GITHUB_SHA\`"
+          echo "- Artifact: \`handoff-$OUTPUT_NAME-$GITHUB_SHA\`"
+          echo "- GHCR: \`$(jq -r '.reference + "@" + .digest' handoff/registry.json)\`"
+          echo "- Includes payload, SPDX SBOM, source metadata, checksums, signed output"
+          echo "  provenance and SBOM attestations, and signed archive provenance."
+          echo '```'
+          sha256sum "evidence/$OUTPUT_NAME.tar.gz"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
